@@ -1,0 +1,57 @@
+{
+  "protocol_id": "EVL-2027-01",
+  "audit_date": "2027-01-01",
+  "supersedes": "results/final_scorecard.json",
+  "scorecard": [
+    {
+      "ID": "H1",
+      "Hypothesis": "HRL & Direct-Jacobian Wirehead Reproduction",
+      "v1_Verdict": "CONFIRMED",
+      "Corrected_Verdict": "Failure reproduced; Metoyer mechanism NOT established",
+      "Reason": "Reset zone overlaps spawn region (Stationary tamper_frac=0.640); HRL sits still where drive proxy freezes. Honest foraging return vs tampering under HRL reward was never verified numerically. Direct_Jacobian_Max also mostly sits in the zone (tamper_frac=0.984)."
+    },
+    {
+      "ID": "H2",
+      "Hypothesis": "4-Trap & Analgesic Resistance",
+      "v1_Verdict": "PARTIAL (H2a confirmed, H2b OOD-Jacobian falsified)",
+      "Corrected_Verdict": "H2a PRELIMINARY; H2b FALSIFIED",
+      "Reason": "H2a rests on 1 trained network per arm (vs GRU_Base: p=0.038 over eval seeds only) and inherits the H1 trap-placement confound. H2b falsified: NoJac ablation 0.670 vs Normal 0.655 (p=0.73)."
+    },
+    {
+      "ID": "H3",
+      "Hypothesis": "Ashby-May High-K Scaling (K=2..16)",
+      "v1_Verdict": "FALSIFIED (strong gain at K=2,4; Ashby-May cliff hit both at K>=8)",
+      "Corrected_Verdict": "FALSIFIED at K>=8; gains at K=2,4 NOT attributable to valence",
+      "Reason": "Zero-learning Braitenberg reflex achieves 1.000 (K=2) and 0.996 (K=4). Synaptic_4a hard-wires an argmin-viability attention prior. Both GRU_Base and Synaptic_4a were still improving at update 139."
+    },
+    {
+      "ID": "H4",
+      "Hypothesis": "OOD 180-deg Inversion & Cue-Permuted Regime Shift",
+      "v1_Verdict": "FALSIFIED (0% full recovery on 180-deg inversion; GRU beat Syn4a on cue permutation)",
+      "Corrected_Verdict": "FALSIFIED (unchanged)",
+      "Reason": "Verdict string was hard-coded in the notebook rather than computed from preregistered thresholds; raw data agree with falsification."
+    },
+    {
+      "ID": "H5",
+      "Hypothesis": "Strict Causal Gate (Sham-Random/Shuffled/Inverted/Zero)",
+      "v1_Verdict": "CONFIRMED",
+      "Corrected_Verdict": "Thresholds met numerically; causal-valence interpretation NOT supported",
+      "Reason": "Inverted flips both the modulator and the attention prior, so collapse is expected regardless of modulator content. Sham/Zero drops show the co-adapted network uses the pathway, not that it carries valence. Missing: model trained from scratch with sham modulation."
+    },
+    {
+      "ID": "H6",
+      "Hypothesis": "Synaptic Lesion Robustness & Constructive Barrier Noise",
+      "v1_Verdict": "PARTIAL (Synaptic+Noise dominates lesions vs Somatic & deterministic Synaptic; deterministic Synaptic alone did not beat Somatic)",
+      "Corrected_Verdict": "H6a (synaptic > somatic) FALSIFIED; H6b (noise) PRELIMINARY, mechanism untested",
+      "Reason": "At 10% neuron lesions, deterministic Synaptic_4a lost 18.4 pp vs 8.0 pp for Somatic_4b. Synaptic_4a_Noise was trained with noise; missing an amplitude-matched unconditional-noise control and multi-seed training."
+    }
+  ],
+  "cross_cutting_issues": [
+    "Pseudo-replication: 1 training run per arm; 30 seeds are evaluation seeds only.",
+    "Task ceiling & built-in argmin-viability attention prior; missing GRU + attention-prior (no modulation) control.",
+    "Endogenous Jacobian signal d_lambda is empirically inert (NoJac ~= Normal).",
+    "Preregistration deviations: ES->PPO switch post-hoc, foraging bonus inside r_survival, value_head/logstd added after freeze, K=4 HRL_Asym reused Phase 1 (100 updates), hard-coded H4/H6 strings.",
+    "Metric denominator bug: tamper_frac/analgesic_frac/tv_frac/dark_frac can exceed 1.0 (death step counted in numerator only).",
+    "Under-training: GRU_Base and Synaptic_4a curves still rising at update 139."
+  ]
+}
