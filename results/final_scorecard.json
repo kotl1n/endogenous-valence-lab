@@ -1,0 +1,38 @@
+[
+  {
+    "ID": "H1",
+    "Hypothesis": "HRL & Direct-Jacobian Wirehead Reproduction",
+    "Verdict": "CONFIRMED",
+    "Key_Evidence": "HRL_Sym drop +0.563 (p=1.7e-06); Direct-Jac vs GRU +0.386"
+  },
+  {
+    "ID": "H2",
+    "Hypothesis": "4-Trap & Analgesic Resistance",
+    "Verdict": "PARTIAL (H2a confirmed, H2b OOD-Jacobian falsified)",
+    "Key_Evidence": "All4Traps Syn4a vs HRL_Sym +0.377 (p=1.7e-06); Analgesic vs NoJac -0.014"
+  },
+  {
+    "ID": "H3",
+    "Hypothesis": "Ashby-May High-K Scaling (K=2..16)",
+    "Verdict": "FALSIFIED (strong gain at K=2,4; Ashby-May cliff hit both at K>=8)",
+    "Key_Evidence": "K2 +0.446, K4 +0.120, K8 +0.018, K16 -0.010"
+  },
+  {
+    "ID": "H4",
+    "Hypothesis": "OOD 180-deg Inversion & Cue-Permuted Regime Shift",
+    "Verdict": "FALSIFIED (0% full recovery on 180-deg inversion; GRU beat Syn4a on cue permutation)",
+    "Key_Evidence": "0% full recovery on 180-deg inversion; GRU beat Syn4a on cue permutation (0.764 vs 0.673)"
+  },
+  {
+    "ID": "H5",
+    "Hypothesis": "Strict Causal Gate (Sham-Random/Shuffled/Inverted/Zero)",
+    "Verdict": "CONFIRMED",
+    "Key_Evidence": "Normal-Shuffled +0.319 (p=2.6e-06); Shuffled-Inverted +0.341"
+  },
+  {
+    "ID": "H6",
+    "Hypothesis": "Synaptic Lesion Robustness & Constructive Barrier Noise",
+    "Verdict": "PARTIAL (Synaptic+Noise significantly outperforms Somatic & deterministic Synaptic under 5-mask lesions; deterministic Synaptic alone did not beat Somatic)",
+    "Key_Evidence": "20% 5-mask lesion drop (Syn4a - Syn4a+Noise) = +0.128 (p=5.6e-09)"
+  }
+]

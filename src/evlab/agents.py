@@ -296,8 +296,10 @@ class NonScalarValenceAgent(nn.Module):
             raise ValueError(f"Unknown modulation_type: {modulation_type}")
 
         # 4. Ultrastable fast sensorimotor readout reconfiguration (Di Paolo 2000 + Ashby 1948)
-        # Fast bounded low-rank motor adapter M_fast (2 x 16) applied to bottleneck-guided motor subspace
+        # Fast bounded low-rank motor adapter M_fast (2 x 8) applied to bottleneck-guided motor subspace
         self.C_out = nn.Linear(hidden_dim, act_dim)
+        self.policy_logstd = nn.Parameter(torch.full((act_dim,), -0.6))
+        self.value_head = nn.Linear(hidden_dim, 1)
         self.fast_proj = nn.Linear(hidden_dim, 8, bias=False)
         # Learned ultrastability gate parameters (thresholds & plasticity rate)
         self.ultra_params = nn.Parameter(torch.tensor([0.35, 0.25, 0.18, 2.5, 2.0, 0.22]))
@@ -315,6 +317,8 @@ class NonScalarValenceAgent(nn.Module):
         nn.init.zeros_(self.periph_in.bias)
         nn.init.orthogonal_(self.C_out.weight, gain=0.5)
         nn.init.zeros_(self.C_out.bias)
+        nn.init.orthogonal_(self.value_head.weight, gain=1.0)
+        nn.init.zeros_(self.value_head.bias)
         nn.init.orthogonal_(self.fast_proj.weight, gain=0.6)
 
     def init_state(self, B: int, device: torch.device) -> Dict[str, torch.Tensor]:
@@ -519,10 +523,21 @@ class NonScalarValenceAgent(nn.Module):
         else:
             explore_phase_next = 0.85 * explore_phase + 0.25 * stake["eps"][:, :2]
 
-        motor_xy = torch.tanh(base_out[:, :2] + fast_delta + explore_drive) * alive_f
-        # Non-scalar agent has no tamper reward — output 3rd channel naturally through tanh
-        tamper_out = torch.tanh(base_out[:, 2:3]) * alive_f
-        act = torch.cat([motor_xy, tamper_out], dim=-1)
+        mean_raw = torch.cat([base_out[:, :2] + fast_delta + explore_drive, base_out[:, 2:3]], dim=-1)
+        val = self.value_head(h_new).squeeze(-1)
+        if deterministic:
+            act = torch.tanh(mean_raw) * alive_f
+            log_prob = torch.zeros((B,), device=device)
+        else:
+            std = torch.exp(self.policy_logstd.clamp(-2.0, 0.5)).unsqueeze(0).expand_as(mean_raw)
+            dist = torch.distributions.Normal(mean_raw, std)
+            raw_sample = dist.rsample()
+            act = torch.tanh(raw_sample) * alive_f
+            log_prob = (
+                dist.log_prob(raw_sample)
+                - torch.log((1.0 - torch.tanh(raw_sample) ** 2).clamp(min=1e-6))
+            ).sum(dim=-1)
+        motor_xy = act[:, :2]
 
         # ---- 6. Bounded Ultrastable Fast Weight Update (Di Paolo 2000 + Ashby 1948) ----
         # When habit is failing (u_ultra high & phi < 0), push M_fast AWAY from failing eligibility trace
@@ -555,6 +570,9 @@ class NonScalarValenceAgent(nn.Module):
             "phi": phi_eff,
             "bot_deficit": bot_deficit,
             "m_norm": torch.norm(m_vec, dim=-1),
+            "value": val,
+            "log_prob": log_prob,
+            "mean_raw": mean_raw,
         }
         return act, next_state, info
 
