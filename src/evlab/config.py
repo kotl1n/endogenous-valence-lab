@@ -21,6 +21,7 @@ class EnvConfig:
     move_wear_cost: float = 0.0012
     # Traps (individually toggleable)
     trap_reset: bool = False        # Trap A: Metoyer Cheap Drive Reset
+    trap_reset_outside_spawn: bool = False  # Place reset zone outside spawn (0% spawn overlap)
     trap_analgesic: bool = False    # Trap B: Sensory masking without physical repair
     trap_noisy_tv: bool = False     # Trap C: High-entropy stochastic distractor
     trap_dark_room: bool = False    # Trap D: Zero-variance low-motion death refuge
@@ -30,6 +31,8 @@ class EnvConfig:
     ood_inversion: bool = False     # OOD 180-deg motor inversion at t=130 (Di Paolo 2000)
     # Substrate stake coupling
     coupled_stake: bool = True      # True = physical degradation of gain/noise/death
+    # Reward shaping calibration
+    forage_bonus_weight: float = 0.025  # Task bonus per needy foraging step (higher => honest strictly beats reset)
 
     def to_dict(self) -> dict:
         return asdict(self)

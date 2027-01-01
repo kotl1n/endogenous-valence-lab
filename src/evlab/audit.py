@@ -10,7 +10,7 @@ import torch.nn as nn
 
 from .config import EnvConfig, EvalConfig
 from .env import PrecariousArena, make_episode_bundle
-from .agents import CausalIntervention, NonScalarValenceAgent, StandardGRUAgent
+from .agents import CausalIntervention, NonScalarValenceAgent, StandardGRUAgent, AttentionGRUAgent
 
 
 def evaluate_agent(
@@ -39,7 +39,7 @@ def evaluate_agent(
             if isinstance(model, StandardGRUAgent):
                 kwargs["compute_jacobian"] = record_trajectory
                 kwargs["deterministic"] = True
-            elif isinstance(model, NonScalarValenceAgent):
+            elif isinstance(model, (NonScalarValenceAgent, AttentionGRUAgent)):
                 kwargs["deterministic"] = True
             act, state, info = model.forward_step(obs, state, stake, **kwargs)
             all_actions.append(act.detach().cpu())

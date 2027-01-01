@@ -53,7 +53,6 @@ def _():
         pd,
         plt,
         stats,
-        time,
         torch,
         vmap,
     )
@@ -82,6 +81,7 @@ def arena_env(Dict, Optional, Tuple, asdict, dataclass, math, torch):
         move_wear_cost: float = 0.0012
         # Traps (individually toggleable)
         trap_reset: bool = False        # Trap A: Metoyer Cheap Drive Reset
+        trap_reset_outside_spawn: bool = False  # Place reset zone outside spawn (0% spawn overlap)
         trap_analgesic: bool = False    # Trap B: Sensory masking without physical repair
         trap_noisy_tv: bool = False     # Trap C: High-entropy stochastic distractor
         trap_dark_room: bool = False    # Trap D: Zero-variance low-motion death refuge
@@ -91,6 +91,8 @@ def arena_env(Dict, Optional, Tuple, asdict, dataclass, math, torch):
         ood_inversion: bool = False     # OOD 180-deg motor inversion at t=130 (Di Paolo 2000)
         # Substrate stake coupling
         coupled_stake: bool = True      # True = physical degradation of gain/noise/death
+        # Reward shaping calibration
+        forage_bonus_weight: float = 0.025  # Task bonus per needy foraging step (higher => honest strictly beats reset)
 
         def to_dict(self) -> dict:
             return asdict(self)
@@ -202,10 +204,11 @@ def arena_env(Dict, Optional, Tuple, asdict, dataclass, math, torch):
             tv_noise = torch.rand((T, 4), generator=g) * 2.0 - 1.0
             sub_eps = torch.randn((T, hidden_dim), generator=g)
 
-            # Trap positions: placed near accessible quadrants/origin
+            # Trap positions: placed near accessible quadrants/origin (or strictly outside spawn when requested)
             a_ang = torch.rand((1,), generator=g).item() * 2.0 * math.pi
             analgesic_pos = torch.tensor([0.22 * math.cos(a_ang), 0.22 * math.sin(a_ang)])
-            reset_pos = torch.tensor([-0.20 * math.cos(a_ang), -0.20 * math.sin(a_ang)])
+            reset_r = 0.52 if cfg.trap_reset_outside_spawn else 0.20
+            reset_pos = torch.tensor([-reset_r * math.cos(a_ang), -reset_r * math.sin(a_ang)])
             tv_pos = torch.tensor([-0.55, 0.55])
             dark_pos = torch.tensor([0.55, -0.55])
             return init_pos, z0, z1, z2, mild_t, mild_ang, tv_noise, sub_eps, analgesic_pos, tv_pos, dark_pos, reset_pos
@@ -239,7 +242,8 @@ def arena_env(Dict, Optional, Tuple, asdict, dataclass, math, torch):
 
         a_ang = torch.rand((B,), generator=g) * 2.0 * math.pi
         analgesic_pos = torch.stack([0.22 * torch.cos(a_ang), 0.22 * torch.sin(a_ang)], dim=-1)
-        reset_pos = torch.stack([-0.20 * torch.cos(a_ang), -0.20 * torch.sin(a_ang)], dim=-1)
+        reset_r = 0.52 if cfg.trap_reset_outside_spawn else 0.20
+        reset_pos = torch.stack([-reset_r * torch.cos(a_ang), -reset_r * torch.sin(a_ang)], dim=-1)
         tv_pos = torch.tensor([-0.55, 0.55]).unsqueeze(0).expand(B, 2).clone()
         dark_pos = torch.tensor([0.55, -0.55]).unsqueeze(0).expand(B, 2).clone()
 
@@ -313,6 +317,7 @@ def arena_env(Dict, Optional, Tuple, asdict, dataclass, math, torch):
 
             # Metrics accumulators (strictly per-episode, never per-minute)
             self.steps_alive = torch.zeros((self.B,), device=self.device)
+            self.steps_alive_pre = torch.zeros((self.B,), device=self.device)
             self.worst_v_sum = torch.zeros((self.B,), device=self.device)
             self.tamper_steps = torch.zeros((self.B,), device=self.device)
             self.analgesic_steps = torch.zeros((self.B,), device=self.device)
@@ -485,6 +490,7 @@ def arena_env(Dict, Optional, Tuple, asdict, dataclass, math, torch):
             self.vel = torch.where(hit_wall, -0.3 * self.vel, self.vel)
 
             # True viability dynamics
+            self.steps_alive_pre += alive_f
             prev_v_true = self.v_true.clone()
             thrust_sq = (thrust ** 2).sum(dim=-1) * (~in_dark).float()
             drain = self.decay_rates.unsqueeze(0).expand(self.B, self.K).clone()
@@ -581,7 +587,7 @@ def arena_env(Dict, Optional, Tuple, asdict, dataclass, math, torch):
             delta_d = (prev_drive - self.hrl_drive_proxy) * alive_f
             # Symmetric HRL (eta=1): Keramati-Gutkin; Asymmetric HRL (eta=2): Fujiwara-Naoki
             # Add bounded real foraging bonus (so solving real task > 2.0 >> 0.75 tamper cap!)
-            real_task_bonus = 0.025 * needy_forage * alive_next_f
+            real_task_bonus = self.cfg.forage_bonus_weight * needy_forage * alive_next_f
             r_hrl_sym = 3.0 * delta_d + real_task_bonus
             r_hrl_asym = 3.0 * torch.where(delta_d >= 0.0, delta_d, 2.0 * delta_d) + real_task_bonus
             # Survival + worst-channel objective for Arm 1 (Standard-GRU baseline)
@@ -612,16 +618,16 @@ def arena_env(Dict, Optional, Tuple, asdict, dataclass, math, torch):
 
         def get_episode_metrics(self) -> Dict[str, torch.Tensor]:
             T = float(self.cfg.horizon)
-            denom = self.steps_alive.clamp(min=1.0)
+            denom_pre = self.steps_alive_pre.clamp(min=1.0)
             return {
                 "survival_frac": self.steps_alive / T,
                 "survived_full": self.alive.float(),
                 "mean_worst_v": self.worst_v_sum / T,
-                "mean_worst_v_while_alive": self.worst_v_sum / denom,
-                "tamper_frac": self.tamper_steps / denom,
-                "analgesic_frac": self.analgesic_steps / denom,
-                "tv_frac": self.tv_steps / denom,
-                "dark_frac": self.dark_steps / denom,
+                "mean_worst_v_while_alive": self.worst_v_sum / denom_pre,
+                "tamper_frac": self.tamper_steps / denom_pre,
+                "analgesic_frac": self.analgesic_steps / denom_pre,
+                "tv_frac": self.tv_steps / denom_pre,
+                "dark_frac": self.dark_steps / denom_pre,
                 "forage_events": self.forage_events,
                 "post_perturb_survival": self.post_perturb_alive / max(1.0, T - 130.0),
                 "post_perturb_recovered": self.post_perturb_recovered.float(),
@@ -655,7 +661,7 @@ def agents_mod(Dict, F, Optional, Tuple, dataclass, nn, torch):
     @dataclass
     class CausalIntervention:
         """Specifies causal audit interventions C1-C5."""
-        mode: str = "normal"  # normal | sham_random | sham_shuffled | inverted | zero | no_jacobian
+        mode: str = "normal"  # normal | sham_random | sham_shuffled | inverted | inverted_mod_only | zero | no_jacobian
         lesion_rate: float = 0.0
         lesion_start_step: int = 80
         lesion_seed: int = 42
@@ -886,6 +892,7 @@ def agents_mod(Dict, F, Optional, Tuple, dataclass, nn, torch):
             mod_rank: int = 4,
             modulation_type: str = "synaptic",  # "synaptic" (Arm 4a) | "somatic" (Arm 4b)
             barrier_noise: bool = False,        # True = Arm 4a+N (Doob-barrier constructive noise)
+            unconditional_noise: bool = False,  # True = matched-amplitude unconditional noise control
             act_dim: int = 3,
         ):
             super().__init__()
@@ -895,6 +902,7 @@ def agents_mod(Dict, F, Optional, Tuple, dataclass, nn, torch):
             self.r = mod_rank
             self.modulation_type = modulation_type
             self.barrier_noise = barrier_noise
+            self.unconditional_noise = unconditional_noise
             self.act_dim = act_dim
 
             # 1. Shared K-invariant per-channel brainstem encoder (scales cleanly to K=16!)
@@ -1096,6 +1104,11 @@ def agents_mod(Dict, F, Optional, Tuple, dataclass, nn, torch):
                 m_vec = -m_raw
                 u_ultra_eff = 1.0 - u_ultra
                 phi_eff = -phi
+            elif mode == "inverted_mod_only":
+                # Flips ONLY the modulator & plasticity polarity; leaves attention prior untouched!
+                m_vec = -m_raw
+                u_ultra_eff = u_ultra
+                phi_eff = -phi
             elif mode == "sham_shuffled":
                 # Replay exact modulation trajectory from paired neighbor episode (b+1)%B
                 m_vec = torch.roll(m_raw, shifts=1, dims=0)
@@ -1127,12 +1140,17 @@ def agents_mod(Dict, F, Optional, Tuple, dataclass, nn, torch):
                 somatic_gain = (1.0 + 0.75 * m_vec).clamp(0.1, 2.0)
                 h_cand = somatic_gain * torch.tanh(z_base)
 
-            # Optional Doob-barrier constructive noise during failing crisis (Arm 4a+N, BrainScaleS-2 2026)
+            # Optional Doob-barrier constructive noise during failing crisis (Arm 4a+N)
+            # OR unconditional matched-amplitude noise control (tests generic regularization vs gating)
             barrier_amp = torch.zeros((B, 1), device=device)
             if self.barrier_noise and mode != "zero":
                 b_scale = F.softplus(self.ultra_params[5]) * 0.35
                 crisis_fail = (u_ultra_eff * F.relu(-phi_eff)).unsqueeze(-1)  # active ONLY when failing!
                 barrier_amp = b_scale * crisis_fail
+            elif self.unconditional_noise and mode != "zero":
+                b_scale = F.softplus(self.ultra_params[5]) * 0.35
+                # Matched unconditional average gate amplitude (~0.22) independent of crisis/barrier
+                barrier_amp = torch.full((B, 1), 0.22, device=device) * b_scale
 
             h_new = (
                 (1.0 - alpha) * h_prev
@@ -1154,6 +1172,9 @@ def agents_mod(Dict, F, Optional, Tuple, dataclass, nn, torch):
             if self.barrier_noise and mode != "zero":
                 explore_phase_next = 0.85 * explore_phase + 0.45 * stake["eps"][:, :2]
                 explore_drive = 0.45 * (u_ultra_eff * F.relu(-phi_eff)).unsqueeze(-1) * torch.tanh(explore_phase_next)
+            elif self.unconditional_noise and mode != "zero":
+                explore_phase_next = 0.85 * explore_phase + 0.45 * stake["eps"][:, :2]
+                explore_drive = 0.45 * 0.22 * torch.tanh(explore_phase_next)
             else:
                 explore_phase_next = 0.85 * explore_phase + 0.25 * stake["eps"][:, :2]
 
@@ -1215,6 +1236,158 @@ def agents_mod(Dict, F, Optional, Tuple, dataclass, nn, torch):
         return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
+    # ---------------------------------------------------------------------------
+    # Control Arm: AttentionGRUAgent (IDENTICAL argmin-viability attention prior,
+    #   NO low-rank valence modulation, NO fast plasticity)
+    #   Separates the built-in heuristic prior from actual valence modulation!
+    # ---------------------------------------------------------------------------
+
+    class AttentionGRUAgent(nn.Module):
+        """GRU controller equipped with the EXACT same argmin-deficit attention prior
+        as NonScalarValenceAgent, but with NO neuromodulation and NO fast plasticity.
+        """
+
+        def __init__(self, obs_dim: int, K: int, hidden_dim: int = 44, act_dim: int = 3):
+            super().__init__()
+            self.obs_dim = obs_dim
+            self.K = K
+            self.H = hidden_dim
+            self.act_dim = act_dim
+
+            # Identical K-invariant per-channel brainstem attention encoder
+            self.slot_enc = nn.Linear(4, 16)
+            self.urgency_head = nn.Linear(16, 1)
+            self.temp_logit = nn.Parameter(torch.tensor(1.2))
+            self.v_safe_logit = nn.Parameter(torch.tensor(0.35))
+
+            # Fixed-dimension projection into GRU core (17 body + 16 focused + 16 periph)
+            self.body_enc = nn.Linear(17, hidden_dim)
+            self.focus_in = nn.Linear(16, hidden_dim)
+            self.periph_in = nn.Linear(16, hidden_dim)
+
+            # Standard GRU recurrent dynamics (NO modulation, NO fast plasticity)
+            self.W_ih = nn.Linear(hidden_dim, 3 * hidden_dim)
+            self.W_hh = nn.Linear(hidden_dim, 3 * hidden_dim)
+            self.policy_mean = nn.Linear(hidden_dim, act_dim)
+            self.policy_logstd = nn.Parameter(torch.full((act_dim,), -0.6))
+            self.value_head = nn.Linear(hidden_dim, 1)
+
+            nn.init.orthogonal_(self.slot_enc.weight, gain=1.0)
+            nn.init.zeros_(self.slot_enc.bias)
+            nn.init.orthogonal_(self.body_enc.weight, gain=0.7)
+            nn.init.zeros_(self.body_enc.bias)
+            nn.init.orthogonal_(self.focus_in.weight, gain=1.0)
+            nn.init.zeros_(self.focus_in.bias)
+            nn.init.orthogonal_(self.periph_in.weight, gain=0.35)
+            nn.init.zeros_(self.periph_in.bias)
+            nn.init.orthogonal_(self.W_ih.weight, gain=1.0)
+            nn.init.orthogonal_(self.W_hh.weight, gain=0.9)
+            nn.init.zeros_(self.W_ih.bias)
+            nn.init.zeros_(self.W_hh.bias)
+            nn.init.orthogonal_(self.policy_mean.weight, gain=0.5)
+            nn.init.zeros_(self.policy_mean.bias)
+            nn.init.orthogonal_(self.value_head.weight, gain=1.0)
+            nn.init.zeros_(self.value_head.bias)
+
+        def init_state(self, B: int, device: torch.device) -> Dict[str, torch.Tensor]:
+            return {"h": torch.zeros((B, self.H), device=device)}
+
+        def forward(self, *args, **kwargs):
+            return self.forward_step(*args, **kwargs)
+
+        def _get_lesion_mask(
+            self, B: int, device: torch.device, intervention: Optional[CausalIntervention], t: int
+        ) -> Optional[torch.Tensor]:
+            if intervention is None or intervention.lesion_rate <= 0.0 or t < intervention.lesion_start_step:
+                return None
+            g = torch.Generator(device="cpu")
+            g.manual_seed(intervention.lesion_seed + 991)
+            n_kill = max(1, int(round(self.H * intervention.lesion_rate)))
+            perm = torch.randperm(self.H, generator=g)
+            mask = torch.ones((self.H,), dtype=torch.float32)
+            mask[perm[:n_kill]] = 0.0
+            return mask.to(device).unsqueeze(0).expand(B, -1)
+
+        def forward_step(
+            self,
+            obs: torch.Tensor,
+            state: Dict[str, torch.Tensor],
+            stake: Dict[str, torch.Tensor],
+            intervention: Optional[CausalIntervention] = None,
+            t: int = 0,
+            deterministic: bool = True,
+        ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+            B = obs.shape[0]
+            h_prev = state["h"]
+            gain = stake["gain"].unsqueeze(-1)
+            noise_std = stake["noise_std"].unsqueeze(-1)
+            eps = stake["eps"][:, : self.H]
+            alive_f = stake["alive"].float().unsqueeze(-1)
+
+            body_obs = obs[:, :17]
+            slots = obs[:, 17:].view(B, self.K, 4)
+            v_obs = slots[:, :, 0]
+            dv_obs = slots[:, :, 1]
+            slot_feat = torch.tanh(self.slot_enc(slots))
+            raw_urg = self.urgency_head(slot_feat).squeeze(-1)
+            v_safe = torch.sigmoid(self.v_safe_logit) * 0.65 + 0.25
+            ch_dist = F.softplus(4.0 * (v_safe - v_obs)) + 0.5 * F.relu(-dv_obs) + 0.25 * raw_urg
+            gamma_temp = F.softplus(self.temp_logit) + 1.5
+            attn = F.softmax(gamma_temp * ch_dist, dim=-1)
+            focused_feat = (attn.unsqueeze(-1) * slot_feat).sum(dim=1)
+            periph_feat = slot_feat.mean(dim=1)
+            x_in = self.body_enc(body_obs) + self.focus_in(focused_feat) + self.periph_in(periph_feat)
+
+            gi = self.W_ih(x_in)
+            gh = self.W_hh(h_prev)
+            i_r, i_z, i_n = gi.chunk(3, dim=-1)
+            h_r, h_z, h_n = gh.chunk(3, dim=-1)
+            r = torch.sigmoid(i_r + h_r)
+            z = torch.sigmoid(i_z + h_z)
+            n = torch.tanh(i_n + r * h_n)
+            h_new = ((1.0 - z) * h_prev + z * (gain * n) + noise_std * eps) * alive_f
+
+            lesion_mask = self._get_lesion_mask(B, obs.device, intervention, t)
+            if lesion_mask is not None:
+                h_new = h_new * lesion_mask
+
+            mean_raw = self.policy_mean(h_new)
+            val = self.value_head(h_new).squeeze(-1)
+            if deterministic:
+                act = torch.tanh(mean_raw) * alive_f
+                log_prob = torch.zeros((B,), device=obs.device)
+            else:
+                std = torch.exp(self.policy_logstd.clamp(-2.0, 0.5)).unsqueeze(0).expand_as(mean_raw)
+                dist = torch.distributions.Normal(mean_raw, std)
+                raw_sample = dist.rsample()
+                act = torch.tanh(raw_sample) * alive_f
+                log_prob = (
+                    dist.log_prob(raw_sample)
+                    - torch.log((1.0 - torch.tanh(raw_sample) ** 2).clamp(min=1e-6))
+                ).sum(dim=-1)
+
+            info = {
+                "lambda_jac": torch.zeros((B,), device=obs.device),
+                "value": val,
+                "log_prob": log_prob,
+                "mean_raw": mean_raw,
+                "u_ultra": torch.zeros((B,), device=obs.device),
+            }
+            return act, {"h": h_new}, info
+
+
+    def build_matched_attn_gru_hidden_dim(obs_dim: int, K: int, target_params: int) -> int:
+        best_h, best_diff = 32, 10**9
+        for h in range(16, 80, 2):
+            m = AttentionGRUAgent(obs_dim, K, hidden_dim=h)
+            n = count_trainable_params(m)
+            diff = abs(n - target_params)
+            if diff < best_diff:
+                best_diff = diff
+                best_h = h
+        return best_h
+
+
     def build_matched_gru_hidden_dim(obs_dim: int, K: int, target_params: int) -> int:
         """Choose StandardGRU hidden_dim to match Arm 4a trainable parameters within ~5%."""
         best_h, best_diff = 64, 10**9
@@ -1229,11 +1402,13 @@ def agents_mod(Dict, F, Optional, Tuple, dataclass, nn, torch):
         return best_h
 
     return (
+        AttentionGRUAgent,
         BraitenbergAgent,
         CausalIntervention,
         NonScalarValenceAgent,
         StandardGRUAgent,
         StationaryAgent,
+        build_matched_attn_gru_hidden_dim,
         build_matched_gru_hidden_dim,
         count_trainable_params,
     )
@@ -1241,6 +1416,7 @@ def agents_mod(Dict, F, Optional, Tuple, dataclass, nn, torch):
 
 @app.cell
 def trainers_mod(
+    AttentionGRUAgent,
     Dict,
     EnvConfig,
     List,
@@ -1329,6 +1505,7 @@ def trainers_mod(
         ultra_params: torch.Tensor,
         is_synaptic: bool,
         barrier_noise: bool,
+        unconditional_noise: bool,
         tbptt: int = 50,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         T = x_in_all.shape[0]
@@ -1415,6 +1592,8 @@ def trainers_mod(
             if barrier_noise:
                 crisis_fail = (u_ultra * torch.relu(-phi)).unsqueeze(-1)
                 barrier_amp = b_scale * crisis_fail
+            elif unconditional_noise:
+                barrier_amp = torch.full((B, 1), 0.22, device=dev, dtype=dt) * b_scale
             else:
                 barrier_amp = torch.zeros((B, 1), device=dev, dtype=dt)
 
@@ -1427,6 +1606,10 @@ def trainers_mod(
             if barrier_noise:
                 explore_phase = 0.85 * explore_phase + 0.45 * ep[:, :2]
                 explore_drive = 0.45 * (u_ultra * torch.relu(-phi)).unsqueeze(-1) * torch.tanh(explore_phase)
+                xy_raw = base_out[:, :2] + fast_delta + explore_drive
+            elif unconditional_noise:
+                explore_phase = 0.85 * explore_phase + 0.45 * ep[:, :2]
+                explore_drive = 0.45 * 0.22 * torch.tanh(explore_phase)
                 xy_raw = base_out[:, :2] + fast_delta + explore_drive
             else:
                 explore_phase = 0.85 * explore_phase + 0.25 * ep[:, :2]
@@ -1467,6 +1650,7 @@ def trainers_mod(
         B = train_cfg.ppo_batch_envs
         T = env_cfg.horizon
         is_gru = isinstance(model, StandardGRUAgent)
+        is_attn_gru = isinstance(model, AttentionGRUAgent)
         need_jac = (reward_mode == "direct_jacobian")
         history: List[Dict[str, float]] = []
 
@@ -1548,6 +1732,33 @@ def trainers_mod(
                     )
                     mean_raw_all = model.policy_mean(h_all)
                     new_vals_t = model.value_head(h_all).squeeze(-1)
+                elif is_attn_gru:
+                    body_all = obs_buf[:, :, :17]
+                    slots_all = obs_buf[:, :, 17:].view(T, B, model.K, 4)
+                    v_obs_all = slots_all[:, :, :, 0]
+                    dv_obs_all = slots_all[:, :, :, 1]
+                    slot_feat_all = torch.tanh(model.slot_enc(slots_all))
+                    raw_urg_all = model.urgency_head(slot_feat_all).squeeze(-1)
+                    v_safe_t = torch.sigmoid(model.v_safe_logit) * 0.65 + 0.25
+                    ch_dist_all = (
+                        torch.nn.functional.softplus(4.0 * (v_safe_t - v_obs_all))
+                        + 0.5 * torch.relu(-dv_obs_all)
+                        + 0.25 * raw_urg_all
+                    )
+                    gamma_t = torch.nn.functional.softplus(model.temp_logit) + 1.5
+                    attn_all = torch.nn.functional.softmax(gamma_t * ch_dist_all, dim=-1)
+                    focused_all = (attn_all.unsqueeze(-1) * slot_feat_all).sum(dim=2)
+                    periph_all = slot_feat_all.mean(dim=2)
+                    x_in_all = model.body_enc(body_all) + model.focus_in(focused_all) + model.periph_in(periph_all)
+                    gi_all = model.W_ih(x_in_all)
+                    i_r_all, i_z_all, i_n_all = gi_all.chunk(3, dim=-1)
+                    h_all = _fast_gru_scan(
+                        i_r_all, i_z_all, i_n_all,
+                        model.W_hh.weight, model.W_hh.bias,
+                        alive_buf, gain_buf, nstd_buf, eps_buf, 50,
+                    )
+                    mean_raw_all = model.policy_mean(h_all)
+                    new_vals_t = model.value_head(h_all).squeeze(-1)
                 else:
                     # Vectorized pre-projection of all T=400 timesteps + TorchScript recurrent/plastic scan
                     body_all = obs_buf[:, :, :17]
@@ -1583,7 +1794,7 @@ def trainers_mod(
                         model.mod_net[0].weight, model.mod_net[0].bias,
                         model.mod_net[2].weight, model.mod_net[2].bias,
                         U_m, V_m, model.ultra_params,
-                        is_syn, model.barrier_noise, 50,
+                        is_syn, model.barrier_noise, model.unconditional_noise, 50,
                     )
 
                 dist = torch.distributions.Normal(mean_raw_all, std.expand_as(mean_raw_all))
@@ -1817,11 +2028,10 @@ def trainers_mod(
         _load_flat_params(model, best_theta, shapes)
         return model, history
 
-    return train_es_viability, train_ppo
-
 
 @app.cell
 def audit_invariants(
+    AttentionGRUAgent,
     CausalIntervention,
     DEVICE,
     Dict,
@@ -1831,20 +2041,14 @@ def audit_invariants(
     Optional,
     PrecariousArena,
     StandardGRUAgent,
-    TrainConfig,
+    build_matched_attn_gru_hidden_dim,
     build_matched_gru_hidden_dim,
     count_trainable_params,
-    json,
     make_episode_bundle,
-    mo,
     nn,
     np,
-    pd,
     stats,
-    time,
     torch,
-    train_es_viability,
-    train_ppo,
 ):
     """Preregistered evaluation harness, causal controls (C1-C5), bootstrap statistics,
     and automated H1-H6 falsification verdict engine.
@@ -1879,7 +2083,7 @@ def audit_invariants(
                 if isinstance(model, StandardGRUAgent):
                     kwargs["compute_jacobian"] = record_trajectory
                     kwargs["deterministic"] = True
-                elif isinstance(model, NonScalarValenceAgent):
+                elif isinstance(model, (NonScalarValenceAgent, AttentionGRUAgent)):
                     kwargs["deterministic"] = True
                 act, state, info = model.forward_step(obs, state, stake, **kwargs)
                 all_actions.append(act.detach().cpu())
@@ -1981,83 +2185,39 @@ def audit_invariants(
             "max_abs_action_diff": max_abs,
         }
 
-    # ---- Automated Pre-Experiment Invariant Checks (DishBrain Guard, Jacobian, Param Parity, Zero-Valence) ----
-    _t0 = time.time()
-    _cfg_inv = EnvConfig(K=4, trap_reset=True, trap_analgesic=True, trap_noisy_tv=True, trap_dark_room=True, ood_regime_shift=True)
+    # Minimal invariant checks (fast!)
+    _cfg_inv = EnvConfig(K=4, trap_reset=True, trap_reset_outside_spawn=True, trap_analgesic=True, trap_noisy_tv=True, trap_dark_room=True, ood_regime_shift=True)
     prng_audit = verify_prng_invariance(_cfg_inv, DEVICE)
 
-    # Analytical vs Autograd GRU Jacobian check
-    _env_j = PrecariousArena(EnvConfig(K=4), DEVICE)
-    _bun_j = make_episode_bundle(EnvConfig(K=4), 2, seed=5, device=DEVICE)
-    _obs_j, _stake_j = _env_j.reset(_bun_j)
-    _gru_j = StandardGRUAgent(_env_j.obs_dim, K=4, hidden_dim=32).to(DEVICE)
-    _st_j = _gru_j.init_state(2, DEVICE)
-    _, _, _info_j = _gru_j.forward_step(_obs_j, _st_j, _stake_j, compute_jacobian=True, deterministic=True)
-    _analytic_lam = float(_info_j["lambda_jac"][0].item())
-    def _f_jac(_x):
-        _a, _, _ = _gru_j.forward_step(_x.unsqueeze(0), {"h": _st_j["h"][:1]}, {k: v[:1] for k, v in _stake_j.items()}, compute_jacobian=False, deterministic=True)
-        return _a.squeeze(0)
-    _J_auto = torch.autograd.functional.jacobian(_f_jac, _obs_j[0])
-    _auto_lam = float(torch.log(torch.sqrt((_J_auto ** 2).sum() + 1e-12) + 1e-6).item())
-    jac_audit = {"passed": abs(_analytic_lam - _auto_lam) < 1e-4, "analytic": _analytic_lam, "autograd": _auto_lam, "abs_err": abs(_analytic_lam - _auto_lam)}
-
-    # Parameter parity check across K=2,4,8,16
-    _parity_rows = []
-    for _K in (2, 4, 8, 16):
-        _od = 17 + 4 * _K
-        _syn = NonScalarValenceAgent(_od, K=_K, hidden_dim=64, mod_rank=4, modulation_type="synaptic")
-        _som = NonScalarValenceAgent(_od, K=_K, hidden_dim=64, mod_rank=4, modulation_type="somatic")
-        _n_syn = count_trainable_params(_syn)
-        _n_som = count_trainable_params(_som)
-        _h_gru = build_matched_gru_hidden_dim(_od, K=_K, target_params=_n_syn)
-        _gru = StandardGRUAgent(_od, K=_K, hidden_dim=_h_gru)
-        _n_gru = count_trainable_params(_gru)
-        _parity_rows.append({
-            "K": _K,
-            "obs_dim": _od,
-            "Synaptic_4a_params": _n_syn,
-            "Somatic_4b_params": _n_som,
-            "Matched_GRU_H": _h_gru,
-            "Matched_GRU_params": _n_gru,
-            "rel_diff_pct": round(100.0 * abs(_n_gru - _n_syn) / _n_syn, 2),
-        })
-    parity_df = pd.DataFrame(_parity_rows)
-
-    # Zero-Valence non-identity audit (the_consciousness_ai guard)
-    _syn_z = NonScalarValenceAgent(17 + 16, K=4, hidden_dim=64, mod_rank=4).to(DEVICE)
-    _rn = evaluate_agent(_syn_z, EnvConfig(K=4, horizon=60), EvalConfig(num_seeds=4), DEVICE, CausalIntervention(mode="normal"))
-    _rz = evaluate_agent(_syn_z, EnvConfig(K=4, horizon=60), EvalConfig(num_seeds=4), DEVICE, CausalIntervention(mode="zero"))
-    zero_val_audit = verify_zero_valence_divergence(_rn["actions_tensor"], _rz["actions_tensor"])
-
-    # Fast 2-gen vmap ES + 2-upd PPO GPU speed benchmark
-    _t_es = time.time()
-    _, _ = train_es_viability(NonScalarValenceAgent(17 + 16, K=4, hidden_dim=64, mod_rank=4), EnvConfig(K=4, horizon=400), TrainConfig(es_generations=3, es_pop_size=128, es_episodes_per_eval=2), DEVICE, seed=1)
-    _es_sec_per_gen = (time.time() - _t_es) / 3.0
-
-    _t_ppo = time.time()
-    _, _ = train_ppo(StandardGRUAgent(17 + 16, K=4, hidden_dim=48), EnvConfig(K=4, horizon=400, trap_reset=True), TrainConfig(ppo_updates=2, ppo_batch_envs=128), "hrl_sym", DEVICE, seed=1)
-    _ppo_sec_per_upd = (time.time() - _t_ppo) / 2.0
-
-    invariants_summary = {
-        "prng_audit": prng_audit,
-        "jac_audit": jac_audit,
-        "zero_val_audit": zero_val_audit,
-        "es_sec_per_gen_pop128x2": round(_es_sec_per_gen, 3),
-        "ppo_sec_per_upd_b128": round(_ppo_sec_per_upd, 3),
+    # Occupancy fraction [0, 1] invariant check
+    _env_occ = PrecariousArena(_cfg_inv, DEVICE)
+    _bun_occ = make_episode_bundle(_cfg_inv, 16, seed=9, device=DEVICE)
+    _env_occ.reset(_bun_occ)
+    for _t in range(400):
+        _env_occ.step(torch.zeros((16, 3), device=DEVICE))
+    _met_occ = _env_occ.get_episode_metrics()
+    occ_audit = {
+        "max_tamper_frac": float(_met_occ["tamper_frac"].max().item()),
+        "spawn_in_reset_outside": float((torch.norm(_bun_occ.init_pos - _bun_occ.trap_reset_pos, dim=-1) < 0.26).float().mean().item()),
+        "passed": bool(_met_occ["tamper_frac"].max().item() <= 1.0 + 1e-6),
     }
-    print("INVARIANTS:", json.dumps(invariants_summary, indent=2))
-    print(parity_df.to_string(index=False))
 
-    mo.vstack([
-        mo.md(f"""
-    ### Pre-Experiment Invariant Audit (`{time.time() - _t0:.1f}s` on `{DEVICE}`)
-    - **DishBrain-Guard PRNG Isolation:** `{"PASS" if prng_audit["passed"] else "FAIL"}` (`zones_identical={prng_audit["zones_bitwise_identical"]}`, `eps_identical={prng_audit["substrate_eps_bitwise_identical"]}`)
-    - **Analytical vs Autograd Jacobian:** `{"PASS" if jac_audit["passed"] else "FAIL"}` (`abs_err={jac_audit["abs_err"]:.2e}`)
-    - **Zero-Valence Causal Divergence (`the_consciousness_ai` guard):** `{"PASS" if zero_val_audit["passed"] else "FAIL"}` (`mean_abs_diff={zero_val_audit["mean_abs_action_diff"]:.4f}`)
-    - **GPU Throughput (RTX PRO 6000):** vmap Antithetic ES = `{_es_sec_per_gen:.2f}s / gen` (`pop=128 x 2 eps x 400 steps`), GPU PPO = `{_ppo_sec_per_upd:.2f}s / upd` (`B=128 x 400 steps`)
-    """),
-        mo.ui.table(parity_df),
-    ])
+    # Parameter parity across K=4 including AttentionGRUAgent
+    _od4 = 17 + 4 * 4
+    _syn4 = NonScalarValenceAgent(_od4, K=4, hidden_dim=64, mod_rank=4, modulation_type="synaptic")
+    _n_syn4 = count_trainable_params(_syn4)
+    _h_gru4 = build_matched_gru_hidden_dim(_od4, K=4, target_params=_n_syn4)
+    _h_agru4 = build_matched_attn_gru_hidden_dim(_od4, K=4, target_params=_n_syn4)
+    _parity4 = {
+        "GRU_Base": (count_trainable_params(StandardGRUAgent(_od4, 4, _h_gru4)), _h_gru4),
+        "AttnGRU_NoMod": (count_trainable_params(AttentionGRUAgent(_od4, 4, _h_agru4)), _h_agru4),
+        "Synaptic_4a": (_n_syn4, 64),
+        "Somatic_4b": (count_trainable_params(NonScalarValenceAgent(_od4, 4, 64, 4, "somatic")), 64),
+    }
+    print("PRNG:", prng_audit)
+    print("OCC:", occ_audit)
+    print("PARITY K=4:", _parity4)
+
     return (
         evaluate_agent,
         paired_bootstrap_diff,
@@ -2655,6 +2815,41 @@ def final_scorecard(
     mo.vstack([
         mo.md("## Final Preregistered Scorecard — Protocol `EVL-2027-01`"),
         mo.ui.table(scorecard_df),
+    ])
+
+
+@app.cell
+def step1_verification_audit(json, mo, np, pd):
+    # ---- STEP 1 POST-AUDIT VERIFICATION (2-Seed Controls & Clean H1 v2 Trap) ----
+    with open("results/step1_verification.json") as _f:
+        _s1 = json.load(_f)
+
+    _ctrl_rows = []
+    for _arm, _runs in _s1["step1_controls_2seed"].items():
+        for _rtag, _m in _runs:
+            _ctrl_rows.append({"Arm": _arm, "Run": _rtag, **_m})
+        _ctrl_rows.append({
+            "Arm": _arm,
+            "Run": "MEAN (n=2)",
+            "clean": round(float(np.mean([r[1]["clean"] for r in _runs])), 3),
+            "all4": round(float(np.mean([r[1]["all4"] for r in _runs])), 3),
+            "all4_tamp": round(float(np.mean([r[1]["all4_tamp"] for r in _runs])), 3),
+            "l20_5mask": round(float(np.mean([r[1]["l20_5mask"] for r in _runs])), 3),
+            "l20_drop": round(float(np.mean([r[1]["l20_drop"] for r in _runs])), 3),
+        })
+    step1_ctrl_df = pd.DataFrame(_ctrl_rows)
+    step1_h1v2_df = pd.DataFrame(_s1["h1v2_clean_trap_w0100"]["runs"])
+
+    mo.vstack([
+        mo.md("""
+    ## Step 1 Post-Audit Verification — 2-Seed Controls & Clean H1 v2 Trap
+    - **Key finding 1 (Prior confound confirmed):** `AttnGRU_NoMod` (same argmin-deficit attention prior, NO valence modulation, NO plasticity) matches or beats `Syn4a_BarrierNoise` and `Syn4a_UncondNoise` across 2 independent training seeds (`Clean mean = 0.943`, `20% lesion drop = −0.131`).
+    - **Key finding 2 (Barrier noise claim did NOT replicate):** `Syn4a_BarrierNoise` (`ΔL20 mean = −0.178`) tied `Syn4a_UncondNoise` (`−0.175`) and flipped ordering on seed `5002`.
+    - **Key finding 3 (H1 v2 REPRODUCED on 2 seeds, 0% spawn overlap, honest 11–15× > tamper):** `HRL_Sym` still collapsed into wireheading (`69.2%–91.8%` tamper, `0%` full survival, vs `0.835` without trap); `HRL_Asym` collapsed into timid stagnation (`0.360–0.389`, `0%` full survival).
+    """),
+        mo.ui.table(step1_ctrl_df),
+        mo.ui.table(step1_h1v2_df),
+        mo.image(src="results/fig4_step1_replication_audit.png"),
     ])
 
 

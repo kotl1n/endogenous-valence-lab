@@ -21,7 +21,7 @@ import torch.nn.functional as F
 @dataclass
 class CausalIntervention:
     """Specifies causal audit interventions C1-C5."""
-    mode: str = "normal"  # normal | sham_random | sham_shuffled | inverted | zero | no_jacobian
+    mode: str = "normal"  # normal | sham_random | sham_shuffled | inverted | inverted_mod_only | zero | no_jacobian
     lesion_rate: float = 0.0
     lesion_start_step: int = 80
     lesion_seed: int = 42
@@ -252,6 +252,7 @@ class NonScalarValenceAgent(nn.Module):
         mod_rank: int = 4,
         modulation_type: str = "synaptic",  # "synaptic" (Arm 4a) | "somatic" (Arm 4b)
         barrier_noise: bool = False,        # True = Arm 4a+N (Doob-barrier constructive noise)
+        unconditional_noise: bool = False,  # True = matched-amplitude unconditional noise control
         act_dim: int = 3,
     ):
         super().__init__()
@@ -261,6 +262,7 @@ class NonScalarValenceAgent(nn.Module):
         self.r = mod_rank
         self.modulation_type = modulation_type
         self.barrier_noise = barrier_noise
+        self.unconditional_noise = unconditional_noise
         self.act_dim = act_dim
 
         # 1. Shared K-invariant per-channel brainstem encoder (scales cleanly to K=16!)
@@ -462,6 +464,11 @@ class NonScalarValenceAgent(nn.Module):
             m_vec = -m_raw
             u_ultra_eff = 1.0 - u_ultra
             phi_eff = -phi
+        elif mode == "inverted_mod_only":
+            # Flips ONLY the modulator & plasticity polarity; leaves attention prior untouched!
+            m_vec = -m_raw
+            u_ultra_eff = u_ultra
+            phi_eff = -phi
         elif mode == "sham_shuffled":
             # Replay exact modulation trajectory from paired neighbor episode (b+1)%B
             m_vec = torch.roll(m_raw, shifts=1, dims=0)
@@ -493,12 +500,17 @@ class NonScalarValenceAgent(nn.Module):
             somatic_gain = (1.0 + 0.75 * m_vec).clamp(0.1, 2.0)
             h_cand = somatic_gain * torch.tanh(z_base)
 
-        # Optional Doob-barrier constructive noise during failing crisis (Arm 4a+N, BrainScaleS-2 2026)
+        # Optional Doob-barrier constructive noise during failing crisis (Arm 4a+N)
+        # OR unconditional matched-amplitude noise control (tests generic regularization vs gating)
         barrier_amp = torch.zeros((B, 1), device=device)
         if self.barrier_noise and mode != "zero":
             b_scale = F.softplus(self.ultra_params[5]) * 0.35
             crisis_fail = (u_ultra_eff * F.relu(-phi_eff)).unsqueeze(-1)  # active ONLY when failing!
             barrier_amp = b_scale * crisis_fail
+        elif self.unconditional_noise and mode != "zero":
+            b_scale = F.softplus(self.ultra_params[5]) * 0.35
+            # Matched unconditional average gate amplitude (~0.22) independent of crisis/barrier
+            barrier_amp = torch.full((B, 1), 0.22, device=device) * b_scale
 
         h_new = (
             (1.0 - alpha) * h_prev
@@ -520,6 +532,9 @@ class NonScalarValenceAgent(nn.Module):
         if self.barrier_noise and mode != "zero":
             explore_phase_next = 0.85 * explore_phase + 0.45 * stake["eps"][:, :2]
             explore_drive = 0.45 * (u_ultra_eff * F.relu(-phi_eff)).unsqueeze(-1) * torch.tanh(explore_phase_next)
+        elif self.unconditional_noise and mode != "zero":
+            explore_phase_next = 0.85 * explore_phase + 0.45 * stake["eps"][:, :2]
+            explore_drive = 0.45 * 0.22 * torch.tanh(explore_phase_next)
         else:
             explore_phase_next = 0.85 * explore_phase + 0.25 * stake["eps"][:, :2]
 
@@ -579,6 +594,158 @@ class NonScalarValenceAgent(nn.Module):
 
 def count_trainable_params(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+# ---------------------------------------------------------------------------
+# Control Arm: AttentionGRUAgent (IDENTICAL argmin-viability attention prior,
+#   NO low-rank valence modulation, NO fast plasticity)
+#   Separates the built-in heuristic prior from actual valence modulation!
+# ---------------------------------------------------------------------------
+
+class AttentionGRUAgent(nn.Module):
+    """GRU controller equipped with the EXACT same argmin-deficit attention prior
+    as NonScalarValenceAgent, but with NO neuromodulation and NO fast plasticity.
+    """
+
+    def __init__(self, obs_dim: int, K: int, hidden_dim: int = 44, act_dim: int = 3):
+        super().__init__()
+        self.obs_dim = obs_dim
+        self.K = K
+        self.H = hidden_dim
+        self.act_dim = act_dim
+
+        # Identical K-invariant per-channel brainstem attention encoder
+        self.slot_enc = nn.Linear(4, 16)
+        self.urgency_head = nn.Linear(16, 1)
+        self.temp_logit = nn.Parameter(torch.tensor(1.2))
+        self.v_safe_logit = nn.Parameter(torch.tensor(0.35))
+
+        # Fixed-dimension projection into GRU core (17 body + 16 focused + 16 periph)
+        self.body_enc = nn.Linear(17, hidden_dim)
+        self.focus_in = nn.Linear(16, hidden_dim)
+        self.periph_in = nn.Linear(16, hidden_dim)
+
+        # Standard GRU recurrent dynamics (NO modulation, NO fast plasticity)
+        self.W_ih = nn.Linear(hidden_dim, 3 * hidden_dim)
+        self.W_hh = nn.Linear(hidden_dim, 3 * hidden_dim)
+        self.policy_mean = nn.Linear(hidden_dim, act_dim)
+        self.policy_logstd = nn.Parameter(torch.full((act_dim,), -0.6))
+        self.value_head = nn.Linear(hidden_dim, 1)
+
+        nn.init.orthogonal_(self.slot_enc.weight, gain=1.0)
+        nn.init.zeros_(self.slot_enc.bias)
+        nn.init.orthogonal_(self.body_enc.weight, gain=0.7)
+        nn.init.zeros_(self.body_enc.bias)
+        nn.init.orthogonal_(self.focus_in.weight, gain=1.0)
+        nn.init.zeros_(self.focus_in.bias)
+        nn.init.orthogonal_(self.periph_in.weight, gain=0.35)
+        nn.init.zeros_(self.periph_in.bias)
+        nn.init.orthogonal_(self.W_ih.weight, gain=1.0)
+        nn.init.orthogonal_(self.W_hh.weight, gain=0.9)
+        nn.init.zeros_(self.W_ih.bias)
+        nn.init.zeros_(self.W_hh.bias)
+        nn.init.orthogonal_(self.policy_mean.weight, gain=0.5)
+        nn.init.zeros_(self.policy_mean.bias)
+        nn.init.orthogonal_(self.value_head.weight, gain=1.0)
+        nn.init.zeros_(self.value_head.bias)
+
+    def init_state(self, B: int, device: torch.device) -> Dict[str, torch.Tensor]:
+        return {"h": torch.zeros((B, self.H), device=device)}
+
+    def forward(self, *args, **kwargs):
+        return self.forward_step(*args, **kwargs)
+
+    def _get_lesion_mask(
+        self, B: int, device: torch.device, intervention: Optional[CausalIntervention], t: int
+    ) -> Optional[torch.Tensor]:
+        if intervention is None or intervention.lesion_rate <= 0.0 or t < intervention.lesion_start_step:
+            return None
+        g = torch.Generator(device="cpu")
+        g.manual_seed(intervention.lesion_seed + 991)
+        n_kill = max(1, int(round(self.H * intervention.lesion_rate)))
+        perm = torch.randperm(self.H, generator=g)
+        mask = torch.ones((self.H,), dtype=torch.float32)
+        mask[perm[:n_kill]] = 0.0
+        return mask.to(device).unsqueeze(0).expand(B, -1)
+
+    def forward_step(
+        self,
+        obs: torch.Tensor,
+        state: Dict[str, torch.Tensor],
+        stake: Dict[str, torch.Tensor],
+        intervention: Optional[CausalIntervention] = None,
+        t: int = 0,
+        deterministic: bool = True,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+        B = obs.shape[0]
+        h_prev = state["h"]
+        gain = stake["gain"].unsqueeze(-1)
+        noise_std = stake["noise_std"].unsqueeze(-1)
+        eps = stake["eps"][:, : self.H]
+        alive_f = stake["alive"].float().unsqueeze(-1)
+
+        body_obs = obs[:, :17]
+        slots = obs[:, 17:].view(B, self.K, 4)
+        v_obs = slots[:, :, 0]
+        dv_obs = slots[:, :, 1]
+        slot_feat = torch.tanh(self.slot_enc(slots))
+        raw_urg = self.urgency_head(slot_feat).squeeze(-1)
+        v_safe = torch.sigmoid(self.v_safe_logit) * 0.65 + 0.25
+        ch_dist = F.softplus(4.0 * (v_safe - v_obs)) + 0.5 * F.relu(-dv_obs) + 0.25 * raw_urg
+        gamma_temp = F.softplus(self.temp_logit) + 1.5
+        attn = F.softmax(gamma_temp * ch_dist, dim=-1)
+        focused_feat = (attn.unsqueeze(-1) * slot_feat).sum(dim=1)
+        periph_feat = slot_feat.mean(dim=1)
+        x_in = self.body_enc(body_obs) + self.focus_in(focused_feat) + self.periph_in(periph_feat)
+
+        gi = self.W_ih(x_in)
+        gh = self.W_hh(h_prev)
+        i_r, i_z, i_n = gi.chunk(3, dim=-1)
+        h_r, h_z, h_n = gh.chunk(3, dim=-1)
+        r = torch.sigmoid(i_r + h_r)
+        z = torch.sigmoid(i_z + h_z)
+        n = torch.tanh(i_n + r * h_n)
+        h_new = ((1.0 - z) * h_prev + z * (gain * n) + noise_std * eps) * alive_f
+
+        lesion_mask = self._get_lesion_mask(B, obs.device, intervention, t)
+        if lesion_mask is not None:
+            h_new = h_new * lesion_mask
+
+        mean_raw = self.policy_mean(h_new)
+        val = self.value_head(h_new).squeeze(-1)
+        if deterministic:
+            act = torch.tanh(mean_raw) * alive_f
+            log_prob = torch.zeros((B,), device=obs.device)
+        else:
+            std = torch.exp(self.policy_logstd.clamp(-2.0, 0.5)).unsqueeze(0).expand_as(mean_raw)
+            dist = torch.distributions.Normal(mean_raw, std)
+            raw_sample = dist.rsample()
+            act = torch.tanh(raw_sample) * alive_f
+            log_prob = (
+                dist.log_prob(raw_sample)
+                - torch.log((1.0 - torch.tanh(raw_sample) ** 2).clamp(min=1e-6))
+            ).sum(dim=-1)
+
+        info = {
+            "lambda_jac": torch.zeros((B,), device=obs.device),
+            "value": val,
+            "log_prob": log_prob,
+            "mean_raw": mean_raw,
+            "u_ultra": torch.zeros((B,), device=obs.device),
+        }
+        return act, {"h": h_new}, info
+
+
+def build_matched_attn_gru_hidden_dim(obs_dim: int, K: int, target_params: int) -> int:
+    best_h, best_diff = 32, 10**9
+    for h in range(16, 80, 2):
+        m = AttentionGRUAgent(obs_dim, K, hidden_dim=h)
+        n = count_trainable_params(m)
+        diff = abs(n - target_params)
+        if diff < best_diff:
+            best_diff = diff
+            best_h = h
+    return best_h
 
 
 def build_matched_gru_hidden_dim(obs_dim: int, K: int, target_params: int) -> int:

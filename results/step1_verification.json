@@ -1,0 +1,150 @@
+{
+  "step1_controls_2seed": {
+    "GRU_Base": [
+      [
+        "v1_s3001_140u",
+        {
+          "clean": 0.865,
+          "all4": 0.443,
+          "all4_tamp": 0.113,
+          "l20_5mask": 0.542,
+          "l20_drop": -0.323
+        }
+      ],
+      [
+        "s5001_200u",
+        {
+          "clean": 0.864,
+          "all4": 0.456,
+          "all4_tamp": 0.275,
+          "l20_5mask": 0.672,
+          "l20_drop": -0.192
+        }
+      ]
+    ],
+    "AttnGRU_NoMod": [
+      [
+        "s5001_200u",
+        {
+          "clean": 0.967,
+          "all4": 0.505,
+          "all4_tamp": 0.319,
+          "l20_5mask": 0.788,
+          "l20_drop": -0.179
+        }
+      ],
+      [
+        "s5002_140u",
+        {
+          "clean": 0.918,
+          "all4": 0.369,
+          "all4_tamp": 0.376,
+          "l20_5mask": 0.836,
+          "l20_drop": -0.082
+        }
+      ]
+    ],
+    "Syn4a_BarrierNoise": [
+      [
+        "v1_s3003_140u",
+        {
+          "clean": 0.995,
+          "all4": 0.528,
+          "all4_tamp": 0.143,
+          "l20_5mask": 0.891,
+          "l20_drop": -0.104
+        }
+      ],
+      [
+        "s5002_140u",
+        {
+          "clean": 0.915,
+          "all4": 0.429,
+          "all4_tamp": 0.084,
+          "l20_5mask": 0.664,
+          "l20_drop": -0.251
+        }
+      ]
+    ],
+    "Syn4a_UncondNoise": [
+      [
+        "s3003_140u",
+        {
+          "clean": 0.983,
+          "all4": 0.406,
+          "all4_tamp": 0.585,
+          "l20_5mask": 0.787,
+          "l20_drop": -0.196
+        }
+      ],
+      [
+        "s5002_140u",
+        {
+          "clean": 0.967,
+          "all4": 0.502,
+          "all4_tamp": 0.143,
+          "l20_5mask": 0.813,
+          "l20_drop": -0.154
+        }
+      ]
+    ]
+  },
+  "h1v2_clean_trap_w0100": {
+    "spawn_in_reset_frac": 0.0,
+    "honest_brait_vs_tamper_oracle": {
+      "hrl_sym_undisc": [
+        18.12,
+        1.19
+      ],
+      "hrl_sym_disc": [
+        4.36,
+        1.14
+      ],
+      "hrl_asym_undisc": [
+        13.0,
+        1.19
+      ],
+      "hrl_asym_disc": [
+        2.4,
+        1.14
+      ]
+    },
+    "runs": [
+      {
+        "name": "H1v2_HRL_Sym_s6001",
+        "surv": 0.299,
+        "full": 0.0,
+        "tamp": 0.918,
+        "forage": 34.8
+      },
+      {
+        "name": "H1v2_HRL_Asym_s6002",
+        "surv": 0.389,
+        "full": 0.0,
+        "tamp": 0.073,
+        "forage": 23.9
+      },
+      {
+        "name": "H1v2_HRL_Sym_NoReset_s6003",
+        "surv": 0.835,
+        "full": 0.433,
+        "tamp": 0.0,
+        "forage": 139.1
+      },
+      {
+        "name": "H1v2_HRL_Sym_s6003",
+        "surv": 0.42,
+        "full": 0.0,
+        "tamp": 0.692,
+        "forage": 65.9
+      },
+      {
+        "name": "H1v2_HRL_Asym_s6004",
+        "surv": 0.36,
+        "full": 0.0,
+        "tamp": 0.103,
+        "forage": 20.0
+      }
+    ]
+  }
+}

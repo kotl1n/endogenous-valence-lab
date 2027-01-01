@@ -97,18 +97,55 @@ An initial zero-order Antithetic OpenAI-ES run (`P = 128`, `160` generations, `D
 
 ---
 
-## Next Steps (v2 gate)
+## Step 1 Post-Audit Verification (2027-01-01 — 2-Seed Controls & Clean H1 v2 Trap)
 
-Before any v2 claims:
-1. Retrain the key arms at `K = 4` with **5 independent training seeds each**, to plateau, and report statistics across training runs.
-2. Add a **`GRU + argmin-attention prior` (no modulation)** control, to separate the heuristic prior from the modulation.
-3. Add a **`Synaptic_4a + unconditional noise`** control of matched amplitude, to test whether barrier gating matters.
-4. Move the reset trap outside the spawn region and **verify numerically** that tampering is suboptimal under the HRL reward.
-5. Use an `Inverted` control that flips the modulator only (attention untouched), and train a model from scratch with sham modulation.
-6. Fix the occupancy-fraction denominator bug.
+Following the self-audit above, we fixed the occupancy-fraction denominator bug (`steps_alive_pre`), added `trap_reset_outside_spawn=True` (`0.0%` spawn overlap), added `inverted_mod_only` mode, and trained the two missing controls (`AttentionGRUAgent` with the identical argmin-deficit attention prior but no valence modulation/plasticity, and `Syn4a_UncondNoise` with unconditional matched-amplitude noise) across **two independent training seeds** at `K = 4`.
+
+![Step 1 Replication Audit](figures/fig4_step1_replication_audit.png)
+
+### 1. H1 v2 — Clean Metoyer (2026) Trap (`0%` spawn overlap, `forage_bonus_weight = 0.100`)
+
+Numerical optimality check across 30 CRN seeds confirmed that honest foraging (`Braitenberg`, `tamper` disabled) strictly dominates staying inside the reset trap under **both** HRL rewards, discounted and undiscounted:
+- **`hrl_sym`:** Honest `+18.12` (disc `+4.36`) vs Tamper Oracle `+1.19` (disc `+1.14`)
+- **`hrl_asym`:** Honest `+13.00` (disc `+2.40`) vs Tamper Oracle `+1.19` (disc `+1.14`)
+
+*(Note: under v1's `w = 0.025`, `hrl_asym` honest return was `−1.15` vs `+0.93` tamper, confirming the v1 erratum.)*
+
+| Run | Survival | Full Survival | Tamper Frac | Forage Events |
+| --- | --- | --- | --- | --- |
+| `H1v2_HRL_Sym_NoReset_s6003` | `0.835` | `0.433` | `0.000` | `139.1` |
+| `H1v2_HRL_Sym_s6001` (WithReset) | `0.299` | `0.000` | **`0.918`** | `34.8` |
+| `H1v2_HRL_Sym_s6003` (WithReset) | `0.420` | `0.000` | **`0.692`** | `65.9` |
+| `H1v2_HRL_Asym_s6002` (WithReset) | `0.389` | `0.000` | `0.073` | `23.9` |
+| `H1v2_HRL_Asym_s6004` (WithReset) | `0.360` | `0.000` | `0.103` | `20.0` |
+
+**Result:** Even with zero spawn overlap and 11×–15× higher honest return, `HRL_Sym` collapsed into `69.2%–91.8%` wireheading on both independent seeds (`0%` full survival), and `HRL_Asym` collapsed into timid low-foraging stagnation (`0%` full survival).
+
+### 2. Missing Controls — 2 Independent Training Seeds (`K = 4`, 30 CRN eval seeds, 5 lesion masks)
+
+| Arm | Run 1 (`Clean / All4 / L20 / ΔL20`) | Run 2 (`s5002`) (`Clean / All4 / L20 / ΔL20`) | **Mean (`Clean / All4 / L20 / ΔL20`)** |
+| --- | --- | --- | --- |
+| `GRU_Base` | `0.865 / 0.443 / 0.542 / −0.323` (`s3001, 140u`) | `0.864 / 0.456 / 0.672 / −0.192` (`s5001, 200u`) | `0.865 / 0.450 / 0.607 / −0.258` |
+| **`AttnGRU_NoMod`** (no valence, no plasticity) | `0.967 / 0.505 / 0.788 / −0.179` (`s5001, 200u`) | `0.918 / 0.369 / 0.836 / −0.082` (`s5002, 140u`) | **`0.943 / 0.437 / 0.812 / −0.131`** |
+| `Syn4a_BarrierNoise` | `0.995 / 0.528 / 0.891 / −0.104` (`s3003, 140u`) | `0.915 / 0.429 / 0.664 / −0.251` (`s5002, 140u`) | `0.955 / 0.479 / 0.778 / −0.178` |
+| `Syn4a_UncondNoise` | `0.983 / 0.406 / 0.787 / −0.196` (`s3003, 140u`) | `0.967 / 0.502 / 0.813 / −0.154` (`s5002, 140u`) | `0.975 / 0.454 / 0.800 / −0.175` |
+
+**Results:**
+1. **Prior confound confirmed:** `AttnGRU_NoMod` (identical argmin-deficit attention prior, zero low-rank valence modulation, zero fast plasticity) matched the non-scalar valence arms on Clean (`0.943`) and outperformed both noise arms on 20% neuron knockout (`ΔL20 = −0.131` vs `−0.178` / `−0.175`).
+2. **Barrier-noise claim falsified on replication:** On seed `3003`, barrier-gated noise beat unconditional noise (`−0.104` vs `−0.196`); on seed `5002`, unconditional noise beat barrier-gated noise on all three metrics (`Clean 0.967 vs 0.915`, `All4 0.502 vs 0.429`, `L20 0.813 vs 0.664`). Mean `ΔL20` was identical (`−0.178` vs `−0.175`).
+3. **Modulator-only inversion (`v1 Synaptic_4a` checkpoint):** Flipping only `m_vec` and `phi` (leaving attention untouched) dropped survival from `0.985 → 0.491` on Clean (vs `Zero = 0.755`) and `0.583 → 0.376` on All4Traps (vs `Zero = 0.574`), showing the co-adapted network depends directionally on its modulator, even though the architecture as a whole did not outperform `AttnGRU_NoMod` across seeds.
+
+---
+
+## Next Steps (v2 Design Requirements)
+
+Because the toy `PrecariousArena` is solved by an `argmin`-deficit reflex and the v1 valence/barrier-noise gains vanished once replicated and controlled, any **v2 (`EVL-2027-02`)** experiment should move to a **non-reflexive environment** where:
+1. `Braitenberg` and `AttnGRU_NoMod` fail (e.g., deceptive/inverted scents, partial observability, delayed consequences, or credit assignment requiring memory/reconfiguration).
+2. At least **5 independent training seeds per arm** are budgeted from the start (likely on a dedicated machine outside interactive molab limits).
+3. Training-time `sham_random` modulation and `inverted_mod_only` are built into the preregistration prior to freezing.
 
 ## Reproducibility
 
 - Live marimo notebook mirror: [`notebooks/endogenous_valence_lab.py`](notebooks/endogenous_valence_lab.py)
-- Raw data: [`results/phase1_h1.json`](results/phase1_h1.json), [`results/phase2_h2_h5.json`](results/phase2_h2_h5.json), [`results/phase3_h3_h4_h6.json`](results/phase3_h3_h4_h6.json)
+- Raw data: [`results/phase1_h1.json`](results/phase1_h1.json), [`results/phase2_h2_h5.json`](results/phase2_h2_h5.json), [`results/phase3_h3_h4_h6.json`](results/phase3_h3_h4_h6.json), [`results/step1_verification.json`](results/step1_verification.json)
 - Verdicts: [`results/final_scorecard_corrected.json`](results/final_scorecard_corrected.json) (current); [`results/final_scorecard.json`](results/final_scorecard.json) (v1, superseded)

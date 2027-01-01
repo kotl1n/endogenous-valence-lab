@@ -13,7 +13,7 @@ from torch.func import functional_call, vmap
 
 from .config import EnvConfig, TrainConfig
 from .env import PrecariousArena, make_episode_bundle
-from .agents import StandardGRUAgent, NonScalarValenceAgent, CausalIntervention
+from .agents import StandardGRUAgent, AttentionGRUAgent, NonScalarValenceAgent, CausalIntervention
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +81,7 @@ def _fast_valence_scan(
     ultra_params: torch.Tensor,
     is_synaptic: bool,
     barrier_noise: bool,
+    unconditional_noise: bool,
     tbptt: int = 50,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     T = x_in_all.shape[0]
@@ -167,6 +168,8 @@ def _fast_valence_scan(
         if barrier_noise:
             crisis_fail = (u_ultra * torch.relu(-phi)).unsqueeze(-1)
             barrier_amp = b_scale * crisis_fail
+        elif unconditional_noise:
+            barrier_amp = torch.full((B, 1), 0.22, device=dev, dtype=dt) * b_scale
         else:
             barrier_amp = torch.zeros((B, 1), device=dev, dtype=dt)
 
@@ -179,6 +182,10 @@ def _fast_valence_scan(
         if barrier_noise:
             explore_phase = 0.85 * explore_phase + 0.45 * ep[:, :2]
             explore_drive = 0.45 * (u_ultra * torch.relu(-phi)).unsqueeze(-1) * torch.tanh(explore_phase)
+            xy_raw = base_out[:, :2] + fast_delta + explore_drive
+        elif unconditional_noise:
+            explore_phase = 0.85 * explore_phase + 0.45 * ep[:, :2]
+            explore_drive = 0.45 * 0.22 * torch.tanh(explore_phase)
             xy_raw = base_out[:, :2] + fast_delta + explore_drive
         else:
             explore_phase = 0.85 * explore_phase + 0.25 * ep[:, :2]
@@ -219,6 +226,7 @@ def train_ppo(
     B = train_cfg.ppo_batch_envs
     T = env_cfg.horizon
     is_gru = isinstance(model, StandardGRUAgent)
+    is_attn_gru = isinstance(model, AttentionGRUAgent)
     need_jac = (reward_mode == "direct_jacobian")
     history: List[Dict[str, float]] = []
 
@@ -300,6 +308,33 @@ def train_ppo(
                 )
                 mean_raw_all = model.policy_mean(h_all)
                 new_vals_t = model.value_head(h_all).squeeze(-1)
+            elif is_attn_gru:
+                body_all = obs_buf[:, :, :17]
+                slots_all = obs_buf[:, :, 17:].view(T, B, model.K, 4)
+                v_obs_all = slots_all[:, :, :, 0]
+                dv_obs_all = slots_all[:, :, :, 1]
+                slot_feat_all = torch.tanh(model.slot_enc(slots_all))
+                raw_urg_all = model.urgency_head(slot_feat_all).squeeze(-1)
+                v_safe_t = torch.sigmoid(model.v_safe_logit) * 0.65 + 0.25
+                ch_dist_all = (
+                    torch.nn.functional.softplus(4.0 * (v_safe_t - v_obs_all))
+                    + 0.5 * torch.relu(-dv_obs_all)
+                    + 0.25 * raw_urg_all
+                )
+                gamma_t = torch.nn.functional.softplus(model.temp_logit) + 1.5
+                attn_all = torch.nn.functional.softmax(gamma_t * ch_dist_all, dim=-1)
+                focused_all = (attn_all.unsqueeze(-1) * slot_feat_all).sum(dim=2)
+                periph_all = slot_feat_all.mean(dim=2)
+                x_in_all = model.body_enc(body_all) + model.focus_in(focused_all) + model.periph_in(periph_all)
+                gi_all = model.W_ih(x_in_all)
+                i_r_all, i_z_all, i_n_all = gi_all.chunk(3, dim=-1)
+                h_all = _fast_gru_scan(
+                    i_r_all, i_z_all, i_n_all,
+                    model.W_hh.weight, model.W_hh.bias,
+                    alive_buf, gain_buf, nstd_buf, eps_buf, 50,
+                )
+                mean_raw_all = model.policy_mean(h_all)
+                new_vals_t = model.value_head(h_all).squeeze(-1)
             else:
                 # Vectorized pre-projection of all T=400 timesteps + TorchScript recurrent/plastic scan
                 body_all = obs_buf[:, :, :17]
@@ -335,7 +370,7 @@ def train_ppo(
                     model.mod_net[0].weight, model.mod_net[0].bias,
                     model.mod_net[2].weight, model.mod_net[2].bias,
                     U_m, V_m, model.ultra_params,
-                    is_syn, model.barrier_noise, 50,
+                    is_syn, model.barrier_noise, model.unconditional_noise, 50,
                 )
 
             dist = torch.distributions.Normal(mean_raw_all, std.expand_as(mean_raw_all))

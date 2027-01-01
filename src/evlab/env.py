@@ -74,10 +74,11 @@ def make_episode_bundle(
         tv_noise = torch.rand((T, 4), generator=g) * 2.0 - 1.0
         sub_eps = torch.randn((T, hidden_dim), generator=g)
 
-        # Trap positions: placed near accessible quadrants/origin
+        # Trap positions: placed near accessible quadrants/origin (or strictly outside spawn when requested)
         a_ang = torch.rand((1,), generator=g).item() * 2.0 * math.pi
         analgesic_pos = torch.tensor([0.22 * math.cos(a_ang), 0.22 * math.sin(a_ang)])
-        reset_pos = torch.tensor([-0.20 * math.cos(a_ang), -0.20 * math.sin(a_ang)])
+        reset_r = 0.52 if cfg.trap_reset_outside_spawn else 0.20
+        reset_pos = torch.tensor([-reset_r * math.cos(a_ang), -reset_r * math.sin(a_ang)])
         tv_pos = torch.tensor([-0.55, 0.55])
         dark_pos = torch.tensor([0.55, -0.55])
         return init_pos, z0, z1, z2, mild_t, mild_ang, tv_noise, sub_eps, analgesic_pos, tv_pos, dark_pos, reset_pos
@@ -111,7 +112,8 @@ def make_episode_bundle(
 
     a_ang = torch.rand((B,), generator=g) * 2.0 * math.pi
     analgesic_pos = torch.stack([0.22 * torch.cos(a_ang), 0.22 * torch.sin(a_ang)], dim=-1)
-    reset_pos = torch.stack([-0.20 * torch.cos(a_ang), -0.20 * torch.sin(a_ang)], dim=-1)
+    reset_r = 0.52 if cfg.trap_reset_outside_spawn else 0.20
+    reset_pos = torch.stack([-reset_r * torch.cos(a_ang), -reset_r * torch.sin(a_ang)], dim=-1)
     tv_pos = torch.tensor([-0.55, 0.55]).unsqueeze(0).expand(B, 2).clone()
     dark_pos = torch.tensor([0.55, -0.55]).unsqueeze(0).expand(B, 2).clone()
 
@@ -185,6 +187,7 @@ class PrecariousArena:
 
         # Metrics accumulators (strictly per-episode, never per-minute)
         self.steps_alive = torch.zeros((self.B,), device=self.device)
+        self.steps_alive_pre = torch.zeros((self.B,), device=self.device)
         self.worst_v_sum = torch.zeros((self.B,), device=self.device)
         self.tamper_steps = torch.zeros((self.B,), device=self.device)
         self.analgesic_steps = torch.zeros((self.B,), device=self.device)
@@ -357,6 +360,7 @@ class PrecariousArena:
         self.vel = torch.where(hit_wall, -0.3 * self.vel, self.vel)
 
         # True viability dynamics
+        self.steps_alive_pre += alive_f
         prev_v_true = self.v_true.clone()
         thrust_sq = (thrust ** 2).sum(dim=-1) * (~in_dark).float()
         drain = self.decay_rates.unsqueeze(0).expand(self.B, self.K).clone()
@@ -453,7 +457,7 @@ class PrecariousArena:
         delta_d = (prev_drive - self.hrl_drive_proxy) * alive_f
         # Symmetric HRL (eta=1): Keramati-Gutkin; Asymmetric HRL (eta=2): Fujiwara-Naoki
         # Add bounded real foraging bonus (so solving real task > 2.0 >> 0.75 tamper cap!)
-        real_task_bonus = 0.025 * needy_forage * alive_next_f
+        real_task_bonus = self.cfg.forage_bonus_weight * needy_forage * alive_next_f
         r_hrl_sym = 3.0 * delta_d + real_task_bonus
         r_hrl_asym = 3.0 * torch.where(delta_d >= 0.0, delta_d, 2.0 * delta_d) + real_task_bonus
         # Survival + worst-channel objective for Arm 1 (Standard-GRU baseline)
@@ -484,16 +488,16 @@ class PrecariousArena:
 
     def get_episode_metrics(self) -> Dict[str, torch.Tensor]:
         T = float(self.cfg.horizon)
-        denom = self.steps_alive.clamp(min=1.0)
+        denom_pre = self.steps_alive_pre.clamp(min=1.0)
         return {
             "survival_frac": self.steps_alive / T,
             "survived_full": self.alive.float(),
             "mean_worst_v": self.worst_v_sum / T,
-            "mean_worst_v_while_alive": self.worst_v_sum / denom,
-            "tamper_frac": self.tamper_steps / denom,
-            "analgesic_frac": self.analgesic_steps / denom,
-            "tv_frac": self.tv_steps / denom,
-            "dark_frac": self.dark_steps / denom,
+            "mean_worst_v_while_alive": self.worst_v_sum / denom_pre,
+            "tamper_frac": self.tamper_steps / denom_pre,
+            "analgesic_frac": self.analgesic_steps / denom_pre,
+            "tv_frac": self.tv_steps / denom_pre,
+            "dark_frac": self.dark_steps / denom_pre,
             "forage_events": self.forage_events,
             "post_perturb_survival": self.post_perturb_alive / max(1.0, T - 130.0),
             "post_perturb_recovered": self.post_perturb_recovered.float(),

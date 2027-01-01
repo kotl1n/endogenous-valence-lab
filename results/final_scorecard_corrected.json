@@ -7,8 +7,8 @@
       "ID": "H1",
       "Hypothesis": "HRL & Direct-Jacobian Wirehead Reproduction",
       "v1_Verdict": "CONFIRMED",
-      "Corrected_Verdict": "Failure reproduced; Metoyer mechanism NOT established",
-      "Reason": "Reset zone overlaps spawn region (Stationary tamper_frac=0.640); HRL sits still where drive proxy freezes. Honest foraging return vs tampering under HRL reward was never verified numerically. Direct_Jacobian_Max also mostly sits in the zone (tamper_frac=0.984)."
+      "Corrected_Verdict": "REPRODUCED in H1 v2 (2 seeds, clean trap); v1 setup confounded",
+      "Reason": "v1 overlapped spawn (63.3%) and w=0.025 made HRL_Asym tamper optimal. Step 1 H1 v2 (0% spawn overlap, w=0.100 where honest foraging beats tampering +18.12 vs +1.19 undiscounted and +4.36 vs +1.14 discounted) still collapsed across 2 seeds: HRL_Sym surv=0.299/0.420 (tamp=0.918/0.692, 0% full vs 0.835 NoReset); HRL_Asym surv=0.389/0.360 (0% full, timid stagnation)."
     },
     {
       "ID": "H2",
@@ -42,8 +42,8 @@
       "ID": "H6",
       "Hypothesis": "Synaptic Lesion Robustness & Constructive Barrier Noise",
       "v1_Verdict": "PARTIAL (Synaptic+Noise dominates lesions vs Somatic & deterministic Synaptic; deterministic Synaptic alone did not beat Somatic)",
-      "Corrected_Verdict": "H6a (synaptic > somatic) FALSIFIED; H6b (noise) PRELIMINARY, mechanism untested",
-      "Reason": "At 10% neuron lesions, deterministic Synaptic_4a lost 18.4 pp vs 8.0 pp for Somatic_4b. Synaptic_4a_Noise was trained with noise; missing an amplitude-matched unconditional-noise control and multi-seed training."
+      "Corrected_Verdict": "H6a (synaptic > somatic) FALSIFIED; H6b (barrier noise) NOT REPLICATED (2 seeds)",
+      "Reason": "At 10% lesions, deterministic Synaptic_4a lost 18.4 pp vs 8.0 pp for Somatic_4b. In Step 1 2-seed replication (30 eval seeds x 5 masks), Syn4a_BarrierNoise flipped on seed 5002 (mean dL20=-0.178) tying Syn4a_UncondNoise (-0.175) and losing to AttnGRU_NoMod (-0.131)."
     }
   ],
   "cross_cutting_issues": [
@@ -52,6 +52,7 @@
     "Endogenous Jacobian signal d_lambda is empirically inert (NoJac ~= Normal).",
     "Preregistration deviations: ES->PPO switch post-hoc, foraging bonus inside r_survival, value_head/logstd added after freeze, K=4 HRL_Asym reused Phase 1 (100 updates), hard-coded H4/H6 strings.",
     "Metric denominator bug: tamper_frac/analgesic_frac/tv_frac/dark_frac can exceed 1.0 (death step counted in numerator only).",
-    "Under-training: GRU_Base and Synaptic_4a curves still rising at update 139."
+    "Under-training: GRU_Base and Synaptic_4a curves still rising at update 139.",
+    "Step 1 2-seed control confirmation: AttnGRU_NoMod (argmin attention prior, zero valence/plasticity) matched/beat both Syn4a noise arms (Clean mean 0.943, L20 drop -0.131 vs -0.178/-0.175)."
   ]
 }
